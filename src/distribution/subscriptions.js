@@ -94,6 +94,38 @@ export class Subscriptions {
     return subscription.sites.filter((id) => this.registry.site(id).active);
   }
 
+  // Migration state visible to this subscription: only devices currently continuing at a
+  // site in scope are reported, so an old-site-only client never learns west continuation.
+  continuity(sites) {
+    const siteSet = new Set(sites);
+    const entries = [];
+    for (const device of Object.values(this.state.devices)) {
+      if (!siteSet.has(device.site)) {
+        continue;
+      }
+      for (const migration of device.migrations) {
+        const stream = this.state.streams[device.id];
+        const segment = stream?.segments?.find((item) => item.id === migration.id);
+        const oldThrough = segment?.oldThrough ?? 0;
+        entries.push({
+          device: device.id,
+          id: migration.id,
+          status: migration.status,
+          fromSite: migration.fromSite,
+          toSite: migration.toSite,
+          boundary: migration.boundary,
+          backfillUntil: migration.backfillUntil,
+          oldThrough,
+          complete: migration.status === 'completed',
+        });
+      }
+    }
+    return {
+      state: entries.every((entry) => entry.complete) ? 'complete' : 'incomplete',
+      migrations: entries,
+    };
+  }
+
   onSiteDisabled(site, now) {
     const invalidated = [];
     for (const subscription of Object.values(this.state.subscriptions)) {
@@ -142,7 +174,10 @@ export class Subscriptions {
     const sites = this.effectiveSites(subscription);
     const records = this.inbox.releasedAfter(subscription.cursor, sites, input.maximum);
     if (!records.length) {
-      return { status: 'empty', id: subscription.id, cursor: subscription.cursor };
+      return {
+        status: 'empty', id: subscription.id, cursor: subscription.cursor,
+        continuity: this.continuity(sites),
+      };
     }
     const items = records.map((record) => ({
       recordId: record.id,
@@ -168,7 +203,9 @@ export class Subscriptions {
     };
     this.state.leases[lease.id] = lease;
     subscription.activeLease = lease.id;
-    return this.materialize(lease);
+    const materialized = this.materialize(lease);
+    materialized.continuity = this.continuity(sites);
+    return materialized;
   }
 
   materialize(lease) {
@@ -183,7 +220,8 @@ export class Subscriptions {
         envelope: record.envelope,
       });
     }
-    return { ...clone(lease), payload };
+    const subscription = this.find(lease.subscription);
+    return { ...clone(lease), payload, continuity: this.continuity(this.effectiveSites(subscription)) };
   }
 
   ack(input, now) {

@@ -10,7 +10,7 @@
     npm run build
     npm run demo
 
-演示创建临时账本，接收乱序签名消息并补齐序列，处理重复数据；随后隔离一个含在途领取的站点，重启服务并确认剩余授权数据。程序输出接收、释放及交付结果，并检查业务断言。
+演示创建临时账本，接收乱序签名消息并补齐序列，处理重复数据；随后隔离一个含在途领取的站点，重启服务并确认剩余授权数据。另含授权设备迁区场景：旧区缺段期间新区先交付标记为未完成接续的批次，旧区迟到补交后整段接续完成且双方游标互不串段。程序输出接收、释放及交付结果，并检查业务断言。
 
 ## 使用接口
 
@@ -38,6 +38,17 @@
 更新站点使用 id、expectedRevision 和完整新规则，每次成功更新递增版本。设备登记包含 id、site、keyId、publicKey（Ed25519 DER SPKI 公钥的规范 Base64 表示）、validFrom 和 validUntil（Unix 毫秒）。公钥只属于一台设备。采集时间、读数时间及接收时刻均需满足密钥与站点时窗。登记后设备身份、所属分区及密钥固定。通过 id、reason 撤销设备。设备撤销影响未来接收决定，已接受数据保留原证据。分区隔离使用 id、expectedRevision、reason，阻止该分区后续接收及交付。
 
 标识包含 1 至 80 个 ASCII 字母、数字、点、下划线和连字符，首位为字母或数字。对象原型及属性保留名不能用作标识。时间为整数 Unix 毫秒，版本从 1 开始。
+
+### 授权设备迁区
+
+产线调整后设备可在不更换本体、唯一编号和采集序号的情况下跨分区迁移。迁区属于授权管理操作，输入包含 id、device、fromSite、toSite、boundary、backfillFrom、backfillUntil、reason 和设备 expectedRevision。boundary 为迁区生效的序号边界：序号不大于 boundary 的原件归 fromSite，其后的原件归 toSite，设备登记的当前分区更新为 toSite，设备版本每次迁区递增。backfillFrom 必须等于迁区时连续水位的下一序号，backfillUntil 为旧区授权补交期限（须晚于当前时刻）。同一设备同时只允许一个 active 迁区；旧区无缺段时迁区登记即 completed，否则在旧段补齐后自动完成，也可由 complete-relocation 显式办理。
+
+迁区后流按边界分段，各段维护独立连续水位。旧区在 `[backfillFrom, boundary]` 范围内、且在补交期限之前送达的签名原件保留旧区归属，并豁免旧区的到达年龄窗口；密钥有效期、指标策略等仍按旧区规则校验。补交期限之后送达的旧段来件拒收 BACKFILL_WINDOW_CLOSED 并隔离原件。新区从 boundary 之后采集的批次按新区规则接收，即使旧段仍有缺段也可独立连续释放和交付。信封声明的 site 必须与该序号的实际归属一致，冒用对方分区身份返回 IDENTITY_MISMATCH；同序号不同内容仍按冲突隔离且不覆盖原记录。
+
+`progress` 在原连续水位之外返回 currentSite 与 continuity 列表，逐项给出迁区边界、补交范围与期限、旧段水位 oldThrough、新段水位 newThrough、缺失区间和完成状态。lease 与空领取结果附带 continuity 标记：仅当订阅当前授权分区内不存在未完成迁区时为 complete，否则为 incomplete，订阅方因此不能把新区局部连续误判为整段设备流连续。标记只暴露接续元数据，不包含旧区遥测原件；只订阅新区的使用方无法通过领取或接续标记读到仅旧区授权的数据。
+
+旧区迟到材料补齐时，旧区订阅方的交付游标不会跳过晚到的本区记录，新区已确认的批次也不会被当作第一次交付重新下发。迁区不改变历史领取与确认的业务归属。旧分区被隔离时，旧段补交随该分区接收一起暂停，新区接收、交付以及 progress、relocations、record 等身份与历史查询仍可正常使用。`relocations` 可按设备查询全部迁区及其缺失状态，record 证据中的 segment 与 segmentKind 标注原件属于哪次迁区的 backfill 或 continuation。
+
 
 ### 签名数据协议
 

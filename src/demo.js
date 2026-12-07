@@ -94,10 +94,81 @@ function demonstrate(path) {
   };
 }
 
+function demonstrateRelocation(path) {
+  let now = 1_800_000_000_000;
+  const ledger = new TelemetryLedger(path, { clock: () => now });
+  const eastKey = configure(ledger, now, 'east', 'moving-sensor');
+  configure(ledger, now, 'west', 'west-anchor');
+  ledger.registerSubscription({ id: 'west-forecast', label: 'West forecast', sites: ['west'] });
+  ledger.registerSubscription({ id: 'east-archive', label: 'East archive', sites: ['east'] });
+
+  // East accepts 1, 2 and 4; sequence 3 is still buffered at the old gateway.
+  ledger.ingest(sample('moving-sensor', 'east', 1, now - 3000, eastKey));
+  ledger.ingest(sample('moving-sensor', 'east', 2, now - 2000, eastKey));
+  ledger.ingest(sample('moving-sensor', 'east', 4, now - 1000, eastKey));
+
+  // Authorized relocation: boundary 4, east may backfill sequence 3 until the deadline.
+  const relocation = ledger.relocateDevice({
+    id: 'move-1',
+    device: 'moving-sensor',
+    fromSite: 'east',
+    toSite: 'west',
+    boundary: 4,
+    backfillFrom: 3,
+    backfillUntil: now + 60_000,
+    reason: 'production line rebalanced to west',
+    expectedRevision: 1,
+  });
+  assert.equal(relocation.status, 'active');
+
+  // West batches 5 and 6 deliver while global continuity is still marked incomplete.
+  const westBatch = ledger.ingest(sample('moving-sensor', 'west', 5, now - 500, eastKey));
+  ledger.ingest(sample('moving-sensor', 'west', 6, now, eastKey));
+  assert.equal(westBatch.status, 'released');
+  const westLease = ledger.lease({ id: 'west-forecast', maximum: 10, ttlMs: 5000 });
+  assert.deepEqual(westLease.items.map((item) => item.sequence), [5, 6]);
+  assert.equal(westLease.continuity.state, 'incomplete');
+  const westReceipt = ledger.ack({
+    id: 'west-forecast', leaseId: westLease.id, manifest: westLease.manifest,
+  });
+
+  // Neither gateway may claim the other side's authority.
+  assert.equal(ledger.ingest(sample('moving-sensor', 'west', 3, now - 1500, eastKey)).reason,
+    'IDENTITY_MISMATCH');
+
+  // The late east buffer arrives through the old gateway and closes the continuity gap.
+  const backfill = ledger.ingest(sample('moving-sensor', 'east', 3, now - 1500, eastKey));
+  assert.deepEqual(backfill.released.map((item) => item.sequence), [3, 4]);
+  assert.equal(ledger.progress('moving-sensor').continuity[0].status, 'completed');
+
+  // The east archive cursor picks up the late local records without skipping them.
+  const eastLease = ledger.lease({ id: 'east-archive', maximum: 10, ttlMs: 5000 });
+  assert.deepEqual(eastLease.items.map((item) => [item.site, item.sequence]), [
+    ['east', 1], ['east', 2], ['east', 3], ['east', 4],
+  ]);
+  const eastReceipt = ledger.ack({
+    id: 'east-archive', leaseId: eastLease.id, manifest: eastLease.manifest,
+  });
+  assert.equal(ledger.lease({ id: 'west-forecast', maximum: 10, ttlMs: 5000 }).status, 'empty');
+
+  return {
+    relocation: { id: relocation.id, boundary: relocation.boundary, missing: relocation.missing },
+    westDelivery: westReceipt,
+    backfilled: backfill.released,
+    eastDelivery: eastReceipt,
+    ownership: [1, 3, 5, 6].map((sequence) => ({
+      sequence,
+      site: ledger.record('moving-sensor', sequence).site,
+    })),
+    continuity: ledger.progress('moving-sensor').continuity,
+  };
+}
+
 const directory = mkdtempSync(join(tmpdir(), 'telemetry-trust-demo-'));
 try {
   const result = demonstrate(join(directory, 'ledger.json'));
-  console.log(JSON.stringify(result, null, 2));
+  const relocation = demonstrateRelocation(join(directory, 'relocation.json'));
+  console.log(JSON.stringify({ siteIsolation: result, deviceRelocation: relocation }, null, 2));
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }

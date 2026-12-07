@@ -97,6 +97,8 @@ export class TrustRegistry {
       registeredAt: now,
       revokedAt: null,
       revokedReason: null,
+      revision: 1,
+      migrations: [],
     };
     this.state.devices[id] = device;
     return this.safeDevice(device);
@@ -131,20 +133,52 @@ export class TrustRegistry {
     return clone(site);
   }
 
+  // Resolve which site owns a device sequence and which migration segment it belongs to.
+  // Migrations are ordered by boundary; the last migration whose boundary reaches the
+  // sequence defines the old segment, otherwise the sequence belongs to the current site.
+  resolveSegment(device, sequence) {
+    let owner = device.site;
+    let segment = null;
+    for (const migration of device.migrations) {
+      if (sequence <= migration.boundary) {
+        return { site: migration.fromSite, segment: migration };
+      }
+      owner = migration.toSite;
+    }
+    return { site: owner, segment: null };
+  }
+
   inspect(envelope, now) {
     const { body } = envelope;
     if (!Object.hasOwn(this.state.devices, body.device)) {
       return { allowed: false, reason: 'UNKNOWN_DEVICE' };
     }
     const device = this.state.devices[body.device];
-    if (device.site !== body.site || device.keyId !== body.keyId) {
+    if (device.keyId !== body.keyId) {
+      return { allowed: false, reason: 'IDENTITY_MISMATCH' };
+    }
+    const ownership = this.resolveSegment(device, body.sequence);
+    // The envelope may arrive through either the old or the new gateway, but it must
+    // claim the site that owns the sequence; neither side may use the other's authority.
+    if (ownership.site !== body.site) {
       return { allowed: false, reason: 'IDENTITY_MISMATCH' };
     }
     if (!verifyEnvelope(envelope, device.publicKey)) {
       return { allowed: false, reason: 'SIGNATURE_INVALID' };
     }
-    const site = lookup(this.state.sites, device.site, 'site');
-    const evidence = { site: site.id, revision: site.revision, keyFingerprint: device.keyFingerprint };
+    const site = lookup(this.state.sites, ownership.site, 'site');
+    const activeMigration = device.migrations.at(-1) ?? null;
+    const evidence = {
+      site: site.id,
+      revision: site.revision,
+      keyFingerprint: device.keyFingerprint,
+      // The migration id when this sequence belongs to a relocation, plus whether it is
+      // old-site backfill or the new-site continuation; null for pre-relocation records.
+      segment: ownership.segment ? ownership.segment.id : (activeMigration ? activeMigration.id : null),
+      segmentKind: ownership.segment
+        ? 'backfill'
+        : (activeMigration ? 'continuation' : null),
+    };
     if (!site.active) {
       return { allowed: false, reason: 'SITE_DISABLED', evidence };
     }
@@ -154,12 +188,25 @@ export class TrustRegistry {
     if (body.capturedAt < device.validFrom || body.capturedAt >= device.validUntil || now < device.validFrom || now >= device.validUntil) {
       return { allowed: false, reason: 'KEY_OUT_OF_PERIOD', evidence };
     }
-    if (body.capturedAt > now + site.rules.maxFutureMs || body.capturedAt < now - site.rules.maxAgeMs) {
+    const backfill = ownership.segment;
+    if (backfill) {
+      // Authorized late delivery of an old-site segment: it stays inside the declared
+      // backfill range and deadline. Old-site age windows cannot reject in-flight material.
+      if (body.sequence < backfill.backfillFrom) {
+        return { allowed: false, reason: 'SEQUENCE_ALREADY_CLOSED', evidence };
+      }
+      if (now > backfill.backfillUntil) {
+        return { allowed: false, reason: 'BACKFILL_WINDOW_CLOSED', evidence };
+      }
+    } else if (body.capturedAt > now + site.rules.maxFutureMs || body.capturedAt < now - site.rules.maxAgeMs) {
       return { allowed: false, reason: 'CAPTURE_TIME_OUTSIDE_WINDOW', evidence };
     }
 
     for (const reading of body.readings) {
-      if (reading.time < device.validFrom || reading.time < now - site.rules.maxAgeMs) {
+      if (reading.time < device.validFrom) {
+        return { allowed: false, reason: 'READING_TIME_OUTSIDE_WINDOW', evidence };
+      }
+      if (!backfill && reading.time < now - site.rules.maxAgeMs) {
         return { allowed: false, reason: 'READING_TIME_OUTSIDE_WINDOW', evidence };
       }
       if (!Object.hasOwn(site.rules.metrics, reading.metric)) {
@@ -170,7 +217,13 @@ export class TrustRegistry {
         return { allowed: false, reason: 'METRIC_OUTSIDE_POLICY', evidence };
       }
     }
-    return { allowed: true, evidence, rules: site.rules };
+    return {
+      allowed: true,
+      evidence,
+      rules: site.rules,
+      site: site.id,
+      backfill: ownership.segment,
+    };
   }
 
   site(id) {

@@ -15,6 +15,8 @@ test('later signed batches stay pending until all earlier batches arrive', (t) =
     pending: [2, 4],
     missing: [{ from: 1, to: 1 }, { from: 3, to: 3 }],
     lastCapturedAt: null,
+    currentSite: 'east',
+    continuity: [],
   });
   assert.equal(lease(ledger, 'client').status, 'empty');
   const first = reopen().ingest(envelope(device, 1));

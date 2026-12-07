@@ -1,14 +1,16 @@
 import { Store } from './storage/store.js';
 import { TrustRegistry } from './trust/registry.js';
+import { Relocation } from './trust/relocation.js';
 import { Inbox } from './receiving/inbox.js';
 import { Subscriptions } from './distribution/subscriptions.js';
 import { fields, instant, integer, identifier, requireCondition, clone } from './protocol/validation.js';
 
 function responsibilities(state) {
   const registry = new TrustRegistry(state);
+  const relocation = new Relocation(state, registry);
   const inbox = new Inbox(state, registry);
   const subscriptions = new Subscriptions(state, registry, inbox);
-  return { registry, inbox, subscriptions, state };
+  return { registry, relocation, inbox, subscriptions, state };
 }
 
 export class TelemetryLedger {
@@ -42,6 +44,21 @@ export class TelemetryLedger {
     return this.change('revoke-device', input, ({ registry }, now) => ({
       device: registry.revokeDevice(input, now),
     }));
+  }
+
+  relocateDevice(input) {
+    return this.change('relocate-device', input, ({ relocation }, now) => relocation.register(input, now));
+  }
+
+  completeRelocation(input) {
+    return this.change('complete-relocation', input, ({ relocation }, now) => relocation.complete(input, now));
+  }
+
+  relocations(device) {
+    if (device !== undefined) {
+      identifier(device, 'device');
+    }
+    return this.query(({ relocation }) => relocation.list(device));
   }
 
   disableSite(input) {
